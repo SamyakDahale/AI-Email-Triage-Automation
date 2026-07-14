@@ -1,0 +1,609 @@
+{
+  "name": "AI Email Triage Automation",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## AI Email Triage Automation\n\n**What this does:** Watches a Gmail inbox for new incoming emails, classifies each one with OpenAI (query type, urgency, sentiment, one-line summary), drafts a professional reply, alerts the team in Slack when something is Critical/High urgency, logs everything to Google Sheets, and creates a Gmail draft reply for human review — nothing is auto-sent.\n\n**Credentials required (add before activating):**\n- Gmail OAuth2 (or Service Account) — trigger + creating draft replies\n- OpenAI API key — classification + draft generation\n- Google Sheets OAuth2 — logging to \"Email Triage Log\" and \"Errors\" tabs\n- Slack OAuth2/Bot token (optional) — only needed for the urgent-alert message\n\n**Setup steps:**\n1. Open \"Watch Inbox for New Emails\" → attach Gmail credential → optionally set label/search filter.\n2. Open both OpenAI nodes (\"Classify Query\", \"Generate Draft Reply\") → attach OpenAI credential.\n3. Create a Google Sheet with two tabs: \"Email Triage Log\" (Timestamp Received, Sender Email, Subject, Query Type, Urgency, Sentiment, Summary, Draft Response, Status, Turnaround Time) and \"Errors\" (Timestamp, Sender Email, Subject, Raw Body, Error Reason). Paste the Sheet ID into \"Log to Sheet\" and \"Log Error to Sheet\".\n4. Open \"Alert on Urgent\" → attach Slack credential + real channel ID.\n5. Validate, test with a real email, then activate.\n\n**Note:** Replies are created as Gmail **drafts only** (linked to the original thread) — a human reviews and sends. Query-type-specific branching can be added later via a Switch node after \"Prepare Log Data\".",
+        "height": 420,
+        "width": 900,
+        "color": 6
+      },
+      "id": "e1a1a1a1-0013-4a1a-8a1a-000000000013",
+      "name": "Workflow Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -208,
+        -464
+      ]
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyX",
+              "value": 1,
+              "unit": "minutes"
+            }
+          ]
+        },
+        "authentication": "oAuth2",
+        "event": "messageReceived",
+        "simple": true,
+        "maxResults": 20,
+        "filters": {
+          "readStatus": "unread"
+        }
+      },
+      "id": "e1a1a1a1-0001-4a1a-8a1a-000000000001",
+      "name": "Watch Inbox for New Emails",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        -208,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a1",
+              "name": "senderEmail",
+              "type": "string",
+              "value": "={{ $json.from }}"
+            },
+            {
+              "id": "a2",
+              "name": "subject",
+              "type": "string",
+              "value": "={{ $json.subject }}"
+            },
+            {
+              "id": "a3",
+              "name": "body",
+              "type": "string",
+              "value": "={{ $json.textPlain || $json.textHtml || $json.snippet || '' }}"
+            },
+            {
+              "id": "a4",
+              "name": "receivedAt",
+              "type": "string",
+              "value": "={{ $json.date }}"
+            },
+            {
+              "id": "a5",
+              "name": "messageId",
+              "type": "string",
+              "value": "={{ $json.id }}"
+            },
+            {
+              "id": "a6",
+              "name": "threadId",
+              "type": "string",
+              "value": "={{ $json.threadId }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "e1a1a1a1-0002-4a1a-8a1a-000000000002",
+      "name": "Normalize Email Data",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        48,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "chatModel": "gpt-4o-mini",
+        "prompt": {
+          "messages": [
+            {
+              "role": "system",
+              "content": "You are an email triage classification engine for a customer support inbox. Read the email subject and body, then respond with STRICT JSON ONLY — no markdown, no code fences, no explanations, nothing before or after the JSON object.\n\nReturn exactly this JSON shape:\n{\n  \"query_type\": one of [\"Technical Issue\", \"Billing\", \"General Inquiry\", \"Complaint\", \"Feature Request\", \"Other\"],\n  \"urgency\": one of [\"Low\", \"Medium\", \"High\", \"Critical\"],\n  \"summary\": a single concise sentence summarizing the customer's query,\n  \"sentiment\": one of [\"Positive\", \"Neutral\", \"Negative\"]\n}\n\nOutput only the JSON object, nothing else."
+            },
+            {
+              "content": "=Subject: {{ $json.subject }}\n\nBody:\n{{ $json.body }}"
+            }
+          ]
+        },
+        "options": {
+          "maxTokens": 300,
+          "temperature": 0.2
+        },
+        "requestOptions": {}
+      },
+      "id": "e1a1a1a1-0003-4a1a-8a1a-000000000003",
+      "name": "Classify Query",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1.1,
+      "position": [
+        288,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const allowedTypes = ['Technical Issue', 'Billing', 'General Inquiry', 'Complaint', 'Feature Request', 'Other'];\nconst allowedUrgency = ['Low', 'Medium', 'High', 'Critical'];\nconst allowedSentiment = ['Positive', 'Neutral', 'Negative'];\n\nconst results = [];\n\nfor (const item of $input.all()) {\n  const message = item.json.message || {};\n  const firstChoice = (item.json.choices && item.json.choices[0] && item.json.choices[0].message) || {};\n  const raw = message.content || item.json.content || firstChoice.content || '';\n\n  const cleaned = raw\n    .trim()\n    .replace(/^```json/i, '')\n    .replace(/^```/, '')\n    .replace(/```$/, '')\n    .trim();\n\n  let parsed = {};\n  try {\n    parsed = JSON.parse(cleaned);\n  } catch (error) {\n    parsed = {};\n  }\n\n  results.push({\n    json: {\n      query_type: allowedTypes.includes(parsed.query_type) ? parsed.query_type : 'Uncategorized',\n      urgency: allowedUrgency.includes(parsed.urgency) ? parsed.urgency : 'Medium',\n      sentiment: allowedSentiment.includes(parsed.sentiment) ? parsed.sentiment : 'Neutral',\n      summary: (typeof parsed.summary === 'string' && parsed.summary.trim())\n        ? parsed.summary.trim()\n        : 'Unable to summarize automatically.',\n    },\n    pairedItem: item.pairedItem,\n  });\n}\n\nreturn results;"
+      },
+      "id": "e1a1a1a1-0004-4a1a-8a1a-000000000004",
+      "name": "Parse Classification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        528,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "chatModel": "gpt-4o-mini",
+        "prompt": {
+          "messages": [
+            {
+              "role": "system",
+              "content": "You are a professional, empathetic customer support agent. Write ONLY the plain-text body of an email reply — no subject line, no markdown, no JSON, no signature block beyond a simple sign-off.\n\nAdapt your tone to the situation:\n- If sentiment is \"Negative\", the query_type is \"Complaint\", or urgency is \"High\"/\"Critical\": be extra empathetic, apologetic, and reassuring, and clearly state what happens next.\n- Otherwise: be warm, clear, and efficient.\n\nAddress the customer's specific query using the classification and summary provided. Keep it concise (3-6 short paragraphs max). End with a professional sign-off from \"The Support Team\"."
+            },
+            {
+              "content": "=Original customer email:\nFrom: {{ $('Normalize Email Data').item.json.senderEmail }}\nSubject: {{ $('Normalize Email Data').item.json.subject }}\n\n{{ $('Normalize Email Data').item.json.body }}\n\nClassification:\n- Query Type: {{ $('Parse Classification').item.json.query_type }}\n- Urgency: {{ $('Parse Classification').item.json.urgency }}\n- Sentiment: {{ $('Parse Classification').item.json.sentiment }}\n- Summary: {{ $('Parse Classification').item.json.summary }}\n\nWrite the draft reply now."
+            }
+          ]
+        },
+        "options": {
+          "maxTokens": 400,
+          "temperature": 0.7
+        },
+        "requestOptions": {}
+      },
+      "id": "e1a1a1a1-0005-4a1a-8a1a-000000000005",
+      "name": "Generate Draft Reply",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1.1,
+      "position": [
+        768,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "b1",
+              "name": "sender_email",
+              "type": "string",
+              "value": "={{ $('Normalize Email Data').item.json.senderEmail }}"
+            },
+            {
+              "id": "b2",
+              "name": "subject",
+              "type": "string",
+              "value": "={{ $('Normalize Email Data').item.json.subject }}"
+            },
+            {
+              "id": "b3",
+              "name": "received_at",
+              "type": "string",
+              "value": "={{ $('Normalize Email Data').item.json.receivedAt }}"
+            },
+            {
+              "id": "b4",
+              "name": "message_id",
+              "type": "string",
+              "value": "={{ $('Normalize Email Data').item.json.messageId }}"
+            },
+            {
+              "id": "b5",
+              "name": "thread_id",
+              "type": "string",
+              "value": "={{ $('Normalize Email Data').item.json.threadId }}"
+            },
+            {
+              "id": "b6",
+              "name": "query_type",
+              "type": "string",
+              "value": "={{ $('Parse Classification').item.json.query_type }}"
+            },
+            {
+              "id": "b7",
+              "name": "urgency",
+              "type": "string",
+              "value": "={{ $('Parse Classification').item.json.urgency }}"
+            },
+            {
+              "id": "b8",
+              "name": "sentiment",
+              "type": "string",
+              "value": "={{ $('Parse Classification').item.json.sentiment }}"
+            },
+            {
+              "id": "b9",
+              "name": "summary",
+              "type": "string",
+              "value": "={{ $('Parse Classification').item.json.summary }}"
+            },
+            {
+              "id": "b10",
+              "name": "draft_response",
+              "type": "string",
+              "value": "={{ ($('Generate Draft Reply').item.json.message && $('Generate Draft Reply').item.json.message.content) || $('Generate Draft Reply').item.json.content || '' }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "e1a1a1a1-0006-4a1a-8a1a-000000000006",
+      "name": "Prepare Log Data",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1008,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "or",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.urgency }}",
+              "rightValue": "Critical",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "c2",
+              "leftValue": "={{ $json.urgency }}",
+              "rightValue": "High",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "e1a1a1a1-0007-4a1a-8a1a-000000000007",
+      "name": "Is Urgent?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        1248,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "mode": "id",
+          "value": "REPLACE_WITH_SLACK_CHANNEL_ID"
+        },
+        "text": "=🚨 *{{ $json.urgency }} urgency* email needs attention\n\n*From:* {{ $json.sender_email }}\n*Subject:* {{ $json.subject }}\n*Query Type:* {{ $json.query_type }}\n*Sentiment:* {{ $json.sentiment }}\n\n*Summary:* {{ $json.summary }}\n\n*Draft reply (pending review):*\n{{ $json.draft_response }}",
+        "otherOptions": {}
+      },
+      "id": "e1a1a1a1-0008-4a1a-8a1a-000000000008",
+      "name": "Alert on Urgent",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.4,
+      "position": [
+        1488,
+        -144
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "webhookId": "49f80cbf-7e25-4cc3-b4d3-918d1a48da49",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {},
+      "id": "e1a1a1a1-0009-4a1a-8a1a-000000000009",
+      "name": "Combine Before Logging",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1728,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "mode": "name",
+          "value": "Email Triage Log"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp Received": "={{ $('Prepare Log Data').item.json.received_at }}",
+            "Sender Email": "={{ $('Prepare Log Data').item.json.sender_email }}",
+            "Subject": "={{ $('Prepare Log Data').item.json.subject }}",
+            "Query Type": "={{ $('Prepare Log Data').item.json.query_type }}",
+            "Urgency": "={{ $('Prepare Log Data').item.json.urgency }}",
+            "Sentiment": "={{ $('Prepare Log Data').item.json.sentiment }}",
+            "Summary": "={{ $('Prepare Log Data').item.json.summary }}",
+            "Draft Response": "={{ $('Prepare Log Data').item.json.draft_response }}",
+            "Status": "Pending Review",
+            "Turnaround Time": ""
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "e1a1a1a1-0010-4a1a-8a1a-000000000010",
+      "name": "Log to Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1968,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "resource": "draft",
+        "subject": "=Re: {{ $('Normalize Email Data').item.json.subject }}",
+        "message": "={{ $('Prepare Log Data').item.json.draft_response }}",
+        "options": {
+          "threadId": "={{ $('Normalize Email Data').item.json.threadId }}"
+        }
+      },
+      "id": "e1a1a1a1-0011-4a1a-8a1a-000000000011",
+      "name": "Create Draft Reply",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        2208,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "webhookId": "2472fc58-8035-4dda-9aa9-ffa9db3042a1",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "mode": "name",
+          "value": "Errors"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp": "={{ $now.toISO() }}",
+            "Sender Email": "={{ $('Normalize Email Data').item.json.senderEmail }}",
+            "Subject": "={{ $('Normalize Email Data').item.json.subject }}",
+            "Raw Body": "={{ $('Normalize Email Data').item.json.body }}",
+            "Error Reason": "={{ ($json.error && $json.error.message) || $json.error || 'Unknown error' }}"
+          },
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "e1a1a1a1-0012-4a1a-8a1a-000000000012",
+      "name": "Log Error to Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1248,
+        320
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Watch Inbox for New Emails": {
+      "main": [
+        [
+          {
+            "node": "Normalize Email Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Email Data": {
+      "main": [
+        [
+          {
+            "node": "Classify Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Query": {
+      "main": [
+        [
+          {
+            "node": "Parse Classification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Error to Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Classification": {
+      "main": [
+        [
+          {
+            "node": "Generate Draft Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Draft Reply": {
+      "main": [
+        [
+          {
+            "node": "Prepare Log Data",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Error to Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Log Data": {
+      "main": [
+        [
+          {
+            "node": "Is Urgent?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Urgent?": {
+      "main": [
+        [
+          {
+            "node": "Alert on Urgent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Combine Before Logging",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert on Urgent": {
+      "main": [
+        [
+          {
+            "node": "Combine Before Logging",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Combine Before Logging": {
+      "main": [
+        [
+          {
+            "node": "Log to Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log to Sheet": {
+      "main": [
+        [
+          {
+            "node": "Create Draft Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Error to Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Draft Reply": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Log Error to Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "availableInMCP": false
+  },
+  "versionId": "cd690c51-2222-450e-bbe6-23cd1a560e2e",
+  "meta": {
+    "instanceId": "f625b1d352381ea3c3f6c3f6eb749a13965877bb9d377230e08d64dfd1951eaf"
+  },
+  "id": "x6qJHWOKqhjLWOwB",
+  "tags": []
+}
